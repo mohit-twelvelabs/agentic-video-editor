@@ -34,6 +34,27 @@ Raw Footage + Creative Brief
 | **Editor** | Renders the EditPlan to an MP4 using FFmpeg/MoviePy | FFmpeg |
 | **Reviewer** | Watches the rendered video and scores it on 5 dimensions (0-1 scale) | Gemini |
 
+### Footage Analysis Backend (Pegasus, optional)
+
+The Director's deep footage analysis (`analyze_footage`) runs on Gemini by
+default. An opt-in [TwelveLabs](https://twelvelabs.io) Pegasus backend,
+`analyze_footage_pegasus` in `src/tools/analyze.py`, offers the same
+signature and return shape. Pegasus is a video-native understanding model
+built for footage understanding, which can give tighter scene boundaries
+and more grounded descriptions when assembling an ad from raw clips.
+
+It is fully opt-in and non-breaking — nothing in the default pipeline calls
+it. To use it, set `TWELVELABS_API_KEY` (free tier at
+[twelvelabs.io](https://twelvelabs.io)) and wire the tool into the Director:
+
+```python
+from src.agents.director import build_director
+from src.tools.analyze import analyze_footage_pegasus, search_moments
+
+agent = build_director(brief)
+agent.tools = [analyze_footage_pegasus, search_moments]  # swap in Pegasus
+```
+
 ### Pipeline System
 
 Pipelines are defined as YAML manifests in `pipelines/`. Each step names an agent and optionally a gate or retry condition:

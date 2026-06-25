@@ -1,11 +1,17 @@
 """Analysis tools for the Director agent.
 
-Two pure tool functions:
+Tool functions:
 
 * :func:`analyze_footage` — sends a single video clip to Gemini 3.1 Pro for
   scene-by-scene analysis using the model's native video input. Returns a
   list of plain dicts (one per detected scene) with timing, description,
   rated dimensions, and a key spoken quote.
+
+* :func:`analyze_footage_pegasus` — opt-in TwelveLabs Pegasus backend with the
+  same signature and return shape as :func:`analyze_footage`. Pegasus is a
+  video-native understanding model; wire this into the Director in place of
+  ``analyze_footage`` to assemble the ad from raw footage with TwelveLabs.
+  Requires ``TWELVELABS_API_KEY``; nothing in the default pipeline calls it.
 
 * :func:`search_moments` — purely local, dependency-free ranking over a
   pre-built :class:`FootageIndex`. Scores each shot's description and
@@ -59,6 +65,15 @@ _ALLOWED_REVIEW_VIDEO_PATH: contextvars.ContextVar[str | None] = contextvars.Con
 # --------------------------------------------------------------------------- #
 
 _GEMINI_MODEL = "gemini-3.1-pro-preview"
+
+# Optional TwelveLabs Pegasus backend for :func:`analyze_footage_pegasus`.
+# Pegasus is a video-native understanding model; it is opt-in and never the
+# default — the Director uses Gemini unless a caller explicitly wires in the
+# Pegasus tool. See https://twelvelabs.io.
+_PEGASUS_MODEL = "pegasus1.5"
+# Pegasus sync analyze caps output tokens at 512–98304; the scene array fits
+# comfortably in 2048.
+_PEGASUS_MAX_TOKENS = 2048
 
 # Files larger than this must be uploaded via the Gemini File API rather than
 # inlined as bytes. Inline payloads are subject to per-request size limits and
@@ -354,6 +369,115 @@ def analyze_footage(video_path: str, brief: str) -> list[dict]:
         parsed = [_SceneAnalysis.model_validate(item) for item in json.loads(raw_text)]
 
     return [scene.model_dump() for scene in parsed]
+
+
+def _require_twelvelabs_api_key() -> str:
+    """Read ``TWELVELABS_API_KEY`` from the environment or raise a clear error."""
+    api_key = os.environ.get("TWELVELABS_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "TWELVELABS_API_KEY environment variable is not set. "
+            "Export it before calling analyze_footage_pegasus: "
+            "`export TWELVELABS_API_KEY=...`. "
+            "Grab a free key at https://twelvelabs.io."
+        )
+    return api_key
+
+
+def analyze_footage_pegasus(video_path: str, brief: str) -> list[dict]:
+    """Analyze a video clip scene-by-scene with TwelveLabs Pegasus.
+
+    Drop-in alternative to :func:`analyze_footage` that uses TwelveLabs'
+    video-native Pegasus model instead of Gemini. The return shape is
+    identical (a list of scene dicts), so the Director agent can use this
+    tool interchangeably — wire it into :func:`src.agents.director.build_director`
+    in place of (or alongside) ``analyze_footage`` to opt in. This tool is
+    OPT-IN: nothing in the default pipeline calls it.
+
+    Pegasus is purpose-built for footage understanding — it reasons over the
+    full clip (motion, framing, on-screen action, speech) rather than sampled
+    frames — which tends to give tighter scene boundaries and more grounded
+    descriptions when assembling an ad from raw footage.
+
+    The clip is read locally, base64-encoded, and sent inline (never written
+    anywhere). A JSON-schema response format constrains the output to the same
+    scene contract as :func:`analyze_footage`.
+
+    Args:
+        video_path: Absolute or relative path to a video file (.mp4/.mov/
+            .m4v/.mkv). Pegasus requires a clip between 4 seconds and 1 hour.
+        brief: Free-text creative brief used to prime the model for the
+            ``relevance_to_brief`` rating and the overall scene framing.
+
+    Returns:
+        A list of plain dicts, one per detected scene, with exactly the keys
+        :func:`analyze_footage` returns: ``start_time`` (float seconds),
+        ``end_time`` (float seconds), ``description`` (str), ``energy_level``
+        (int 1–5), ``visual_quality`` (int 1–5), ``relevance_to_brief``
+        (int 1–5), and ``key_quote`` (str, possibly empty).
+
+    Raises:
+        RuntimeError: If ``TWELVELABS_API_KEY`` is not set or Pegasus returns
+            no usable payload.
+        FileNotFoundError: If ``video_path`` does not exist on disk.
+    """
+    import base64
+    import json
+
+    from twelvelabs import TwelveLabs
+    from twelvelabs.types.sync_response_format import SyncResponseFormat
+    from twelvelabs.types.video_context import VideoContext_Base64String
+
+    path = Path(video_path)
+    if not path.exists():
+        raise FileNotFoundError(f"video not found: {video_path}")
+
+    api_key = _require_twelvelabs_api_key()
+    client = TwelveLabs(api_key=api_key)
+
+    # Pegasus' base_64_string expects raw base64 (no data: URI prefix).
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+
+    # Reuse the analyze_footage scene contract so both backends return the
+    # same dict shape; Pegasus constrains its output to this JSON schema.
+    item_schema = _SceneAnalysis.model_json_schema()
+    response_schema = {
+        "type": "object",
+        "properties": {"scenes": {"type": "array", "items": item_schema}},
+        "required": ["scenes"],
+    }
+
+    prompt = (
+        "You are a senior video editor analyzing raw footage for an ad campaign.\n"
+        "Creative brief:\n"
+        f"{brief}\n\n"
+        "Watch the entire clip and break it into distinct scenes. For each scene, "
+        "report start_time and end_time in seconds (relative to the start of the "
+        "clip), a one-sentence description, an energy_level (1=calm, 5=frenetic), "
+        "a visual_quality rating (1=poor, 5=excellent), a relevance_to_brief "
+        "rating (1=off-brief, 5=ideal), and the most notable spoken line as "
+        "key_quote (empty string if there is no speech). Return the scenes array."
+    )
+
+    response = client.analyze(
+        model_name=_PEGASUS_MODEL,
+        video=VideoContext_Base64String(base_64_string=encoded),
+        prompt=prompt,
+        max_tokens=_PEGASUS_MAX_TOKENS,
+        response_format=SyncResponseFormat(
+            type="json_schema", json_schema=response_schema
+        ),
+    )
+
+    raw = getattr(response, "data", None)
+    if not raw:
+        raise RuntimeError("Pegasus analyze response had no data payload")
+
+    payload = json.loads(raw)
+    scenes = payload.get("scenes", payload) if isinstance(payload, dict) else payload
+    # Validate through the same schema analyze_footage uses so callers get an
+    # identical, schema-clean dict shape regardless of backend.
+    return [_SceneAnalysis.model_validate(item).model_dump() for item in scenes]
 
 
 def search_moments(

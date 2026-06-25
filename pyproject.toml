@@ -16,6 +16,7 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "websockets>=13",
+    "twelvelabs>=1.2.8",
 ]
 
 [project.scripts]
